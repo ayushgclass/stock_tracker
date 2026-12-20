@@ -1,0 +1,470 @@
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+
+import pandas as pd
+import plotly.graph_objects as go
+import requests
+import streamlit as st
+import streamlit.components.v1 as components
+import yfinance as yf
+from plotly.subplots import make_subplots
+
+st.set_page_config(page_title="Stock Tracker Pro", page_icon="📈", layout="wide")
+st.markdown("""<style>
+footer, .stAppDeployButton {display:none !important;}
+.block-container {padding-top:2rem; max-width:1300px;}
+.hero {background:linear-gradient(135deg,#0f2747 0%,#0b6b5c 100%); border-radius:18px;
+       padding:26px 32px; margin-bottom:18px; box-shadow:0 8px 30px rgba(0,0,0,.35);}
+.hero h1 {margin:0; font-size:2.1rem; color:#fff; padding:0;}
+.hero p {margin:6px 0 0; color:#b9d3ee; font-size:1rem;}
+.pulse {display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; margin-bottom:18px;}
+.card {background:#111a2e; border:1px solid #1f2c47; border-radius:14px; padding:14px 16px;}
+.card .n {color:#8aa0c0; font-size:.78rem; letter-spacing:.04em;}
+.card .p {font-size:1.3rem; font-weight:700; color:#fff;}
+.up {color:#22c55e; font-weight:600;} .down {color:#ef4444; font-weight:600;}
+.stTabs [data-baseweb="tab-list"] {gap:6px;}
+.stTabs [data-baseweb="tab"] {background:#111a2e; border-radius:10px; padding:8px 16px;}
+.stTabs [aria-selected="true"] {background:#0b6b5c;}
+.stTabs [data-baseweb="tab-highlight"], .stTabs [data-baseweb="tab-border"] {display:none;}
+div[data-testid="stMetric"] {background:#111a2e; border:1px solid #1f2c47; border-radius:14px; padding:12px 16px;}
+section[data-testid="stSidebar"] {border-right:1px solid #1f2c47;}
+</style>""", unsafe_allow_html=True)
+st.markdown('<div class="hero"><h1>📈 Stock Tracker Pro</h1>'
+            '<p>Live markets · Top performers · Technicals · Fundamentals · Institutional activity</p></div>',
+            unsafe_allow_html=True)
+
+STORE = "tracker_data.json"
+
+
+def secret(k):
+    try:
+        return str(st.secrets[k])
+    except Exception:
+        return os.getenv(k, "")
+
+
+FINNHUB = secret("FINNHUB_API_KEY")  # optional: free real-time US quotes
+GIST_ID, GH_TOKEN = secret("GIST_ID"), secret("GITHUB_TOKEN")
+GIST_FILE = "tracker_data.json"
+GH_HEADERS = {"Authorization": f"Bearer {GH_TOKEN}", "Accept": "application/vnd.github+json"}
+DEFAULT_DATA = {"watchlist": ["RELIANCE.NS", "TCS.NS", "BTC-USD", "EURUSD=X"], "alerts": []}
+
+FOREX = ("EURUSD=X,GBPUSD=X,USDJPY=X,USDINR=X,AUDUSD=X,NZDUSD=X,USDCAD=X,USDCHF=X,EURGBP=X,EURJPY=X,"
+         "GBPJPY=X,EURINR=X,GBPINR=X,JPYINR=X,AUDINR=X,CADINR=X,USDCNY=X,USDSGD=X,USDHKD=X,USDAED=X,"
+         "USDSAR=X,USDZAR=X,USDTRY=X,USDMXN=X,USDBRL=X,USDRUB=X,USDKRW=X,USDTHB=X,USDMYR=X,USDIDR=X,"
+         "USDPKR=X,USDBDT=X,USDLKR=X,USDNPR=X,EURCHF=X,EURAUD=X,EURCAD=X,GBPAUD=X,AUDJPY=X,CHFJPY=X")
+CRYPTO = ("BTC-USD,ETH-USD,BNB-USD,XRP-USD,SOL-USD,ADA-USD,DOGE-USD,TRX-USD,DOT-USD,LTC-USD,AVAX-USD,"
+          "LINK-USD,SHIB-USD,BCH-USD,XLM-USD,ATOM-USD,UNI7083-USD,ETC-USD,NEAR-USD,APT21794-USD,"
+          "BTC-INR,ETH-INR,USDT-USD,USDC-USD,TON11419-USD")
+
+PRESETS = {
+    "US large caps": "AAPL,MSFT,NVDA,GOOGL,AMZN,META,TSLA,AVGO,NFLX,AMD,JPM,V,WMT,XOM,LLY",
+    "India (NSE)": "RELIANCE.NS,TCS.NS,INFY.NS,HDFCBANK.NS,ICICIBANK.NS,SBIN.NS,ITC.NS,LT.NS,BHARTIARTL.NS,TATAMOTORS.NS",
+    "Forex (40 pairs)": FOREX,
+    "Crypto (25 coins)": CRYPTO,
+    "Custom": "",
+}
+
+
+# ---------- Saved data (watchlist + alerts) ----------
+def load():
+    try:
+        if GIST_ID and GH_TOKEN:
+            r = requests.get(f"https://api.github.com/gists/{GIST_ID}", headers=GH_HEADERS, timeout=8).json()
+            return json.loads(r["files"][GIST_FILE]["content"])
+        if os.path.exists(STORE):
+            return json.load(open(STORE))
+    except Exception:
+        pass
+    return dict(DEFAULT_DATA)
+
+
+def save():
+    d = st.session_state.data
+    try:
+        if GIST_ID and GH_TOKEN:
+            requests.patch(f"https://api.github.com/gists/{GIST_ID}", headers=GH_HEADERS, timeout=8,
+                           json={"files": {GIST_FILE: {"content": json.dumps(d)}}})
+        else:
+            json.dump(d, open(STORE, "w"))
+    except Exception:
+        pass
+
+
+data = st.session_state.setdefault("data", load())
+
+# ---------- Sidebar ----------
+st.sidebar.header("Settings")
+preset = st.sidebar.selectbox("Stock universe", list(PRESETS))
+raw = st.sidebar.text_area("Tickers (comma separated)", PRESETS[preset], help="Indian stocks need .NS, e.g. TCS.NS")
+universe = [t.strip().upper() for t in raw.split(",") if t.strip()]
+
+wl_raw = st.sidebar.text_area("⭐ My watchlist", ", ".join(data["watchlist"]))
+wl = [t.strip().upper() for t in wl_raw.split(",") if t.strip()]
+if wl != data["watchlist"]:
+    data["watchlist"] = wl
+    save()
+
+refresh = st.sidebar.selectbox("Live refresh", ["5s", "10s", "30s", "60s", "Off"], index=1)
+run_every = None if refresh == "Off" else refresh
+period = st.sidebar.selectbox("Performance period", ["5d", "1mo", "3mo", "6mo", "1y", "5y"], index=2)
+top_n = st.sidebar.slider("Show top N", 3, 20, 10)
+st.sidebar.caption("Real-time US quotes: set FINNHUB_API_KEY (free at finnhub.io). Otherwise Yahoo data may lag.")
+
+
+# ---------- Data helpers ----------
+def quote(t):
+    try:
+        if FINNHUB:
+            r = requests.get("https://finnhub.io/api/v1/quote", params={"symbol": t, "token": FINNHUB}, timeout=5).json()
+            if r.get("c"):
+                return dict(Price=r["c"], Prev=r["pc"], High=r["h"], Low=r["l"])
+        f = yf.Ticker(t).fast_info
+
+        def g(k):
+            try:
+                return f[k]
+            except Exception:
+                return None
+
+        price = g("last_price")
+        return dict(Price=price, Prev=g("previous_close") or price,
+                    High=g("day_high") or price, Low=g("day_low") or price)
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=5)
+def quotes(tickers):
+    with ThreadPoolExecutor(8) as ex:
+        res = list(ex.map(quote, tickers))
+    return {t: r for t, r in zip(tickers, res) if r}
+
+
+@st.cache_data(ttl=300)
+def get_closes(tickers, period):
+    df = yf.download(list(tickers), period=period, auto_adjust=True, progress=False)["Close"]
+    return df.to_frame(tickers[0]) if isinstance(df, pd.Series) else df
+
+
+@st.cache_data(ttl=300)
+def get_history(t, period="1y"):
+    return yf.Ticker(t).history(period=period, auto_adjust=True)
+
+
+@st.cache_data(ttl=3600)
+def get_info(t):
+    return yf.Ticker(t).info
+
+
+@st.cache_data(ttl=300)
+def get_news(t):
+    return yf.Ticker(t).news or []
+
+
+def add_indicators(df):
+    df = df.copy()
+    df["SMA20"] = df["Close"].rolling(20).mean()
+    df["SMA50"] = df["Close"].rolling(50).mean()
+    d = df["Close"].diff()
+    gain = d.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+    loss = (-d.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+    df["RSI"] = 100 - 100 / (1 + gain / loss)
+    df["MACD"] = df["Close"].ewm(span=12, adjust=False).mean() - df["Close"].ewm(span=26, adjust=False).mean()
+    df["Signal"] = df["MACD"].ewm(span=9, adjust=False).mean()
+    return df
+
+
+@st.cache_data(ttl=3600)
+def snapshot(tickers):
+    def one(t):
+        try:
+            h = get_history(t, "6mo")
+            d = add_indicators(h)
+            return dict(
+                Ticker=t,
+                Price=round(h.Close.iloc[-1], 2),
+                PE=get_info(t).get("trailingPE"),
+                RSI=round(d.RSI.iloc[-1], 1),
+                Return3m=round((h.Close.iloc[-1] / h.Close.iloc[-63] - 1) * 100, 1),
+                AboveSMA50=bool(d.Close.iloc[-1] > d.SMA50.iloc[-1]),
+            )
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(8) as ex:
+        return pd.DataFrame([r for r in ex.map(one, tickers) if r])
+
+
+INDICES = {"NIFTY 50": "^NSEI", "SENSEX": "^BSESN", "S&P 500": "^GSPC", "NASDAQ": "^IXIC",
+           "GOLD": "GC=F", "USD/INR": "INR=X", "BITCOIN": "BTC-USD", "EUR/USD": "EURUSD=X"}
+
+
+@st.fragment(run_every=run_every)
+def pulse():
+    q = quotes(tuple(INDICES.values()))
+    html = '<div class="pulse">'
+    for name, sym in INDICES.items():
+        r = q.get(sym)
+        if not r or not r["Price"]:
+            continue
+        chg = (r["Price"] / r["Prev"] - 1) * 100
+        cls, arrow = ("up", "▲") if chg >= 0 else ("down", "▼")
+        html += (f'<div class="card"><div class="n">{name}</div><div class="p">{r["Price"]:,.2f}</div>'
+                 f'<div class="{cls}">{arrow} {abs(chg):.2f}%</div></div>')
+    st.markdown(html + "</div>", unsafe_allow_html=True)
+
+
+pulse()
+
+tabs = st.tabs(["⚡ Live", "🏆 Top", "🔎 Screener", "📊 Technical", "💰 Fundamentals", "📰 News", "🐋 Big Money", "📉 Pro Charts", "🔗 TradingCharts"])
+
+# ---------- Live watchlist + alerts ----------
+with tabs[0]:
+    with st.expander("🔔 Price alerts"):
+        c1, c2, c3, c4 = st.columns([2, 2, 2, 1])
+        at = c1.text_input("Ticker").upper()
+        ad = c2.selectbox("When price is", ["above", "below"])
+        ap = c3.number_input("Price", min_value=0.0, step=1.0)
+        if c4.button("Add") and at and ap:
+            data["alerts"].append({"t": at, "dir": ad, "price": ap})
+            save()
+        for i, a in enumerate(data["alerts"]):
+            x, y = st.columns([6, 1])
+            x.write(f"{a['t']} {a['dir']} {a['price']}")
+            if y.button("✖", key=f"del{i}"):
+                data["alerts"].pop(i)
+                save()
+                st.rerun()
+
+    @st.fragment(run_every=run_every)
+    def live():
+        need = list(dict.fromkeys(data["watchlist"] + [a["t"] for a in data["alerts"]]))
+        q = quotes(tuple(need))
+        rows = []
+        for t in data["watchlist"]:
+            if t in q:
+                r = q[t]
+                chg = (r["Price"] / r["Prev"] - 1) * 100
+                rows.append({"Ticker": t, "Price": round(r["Price"], 2), "Change %": round(chg, 2),
+                             "Day high": round(r["High"], 2), "Day low": round(r["Low"], 2)})
+        if rows:
+            df = pd.DataFrame(rows).set_index("Ticker")
+            st.dataframe(df.style.map(lambda v: "color:#16a34a" if v > 0 else "color:#dc2626", subset=["Change %"]),
+                         use_container_width=True)
+        for a in data["alerts"]:
+            p = q.get(a["t"], {}).get("Price")
+            if p and ((a["dir"] == "above" and p >= a["price"]) or (a["dir"] == "below" and p <= a["price"])):
+                st.error(f"🔔 {a['t']} is {a['dir']} {a['price']} (now {p:.2f})")
+        st.caption(f"Updated {pd.Timestamp.now():%H:%M:%S}" + (" · real-time via Finnhub" if FINNHUB else ""))
+
+    live()
+
+# ---------- Top performers ----------
+with tabs[1]:
+    if len(universe) < 2:
+        st.info("Add at least 2 tickers in the sidebar.")
+    else:
+        closes = get_closes(tuple(universe), period).dropna(how="all")
+        ret = ((closes.iloc[-1] / closes.bfill().iloc[0] - 1) * 100).dropna().sort_values(ascending=False)
+        top = ret.head(top_n)
+        fig = go.Figure(go.Bar(x=top.index, y=top.values, marker_color="#16a34a"))
+        fig.update_layout(title=f"Top {len(top)} performers ({period})", yaxis_title="% return", height=400)
+        st.plotly_chart(fig, use_container_width=True)
+        st.dataframe(pd.DataFrame({"Return %": ret.round(2), "Last price": closes.iloc[-1].round(2)}).dropna(),
+                     use_container_width=True)
+
+# ---------- Screener ----------
+with tabs[2]:
+    st.caption("Filters apply to the stock universe in the sidebar (first 40 tickers).")
+    c1, c2, c3 = st.columns(3)
+    max_pe = c1.slider("Max P/E", 5, 100, 40)
+    rsi_rng = c2.slider("RSI range", 0, 100, (0, 70))
+    min_ret = c3.slider("Min 3-month return %", -50, 100, 0)
+    above = st.checkbox("Price above 50-day average", value=True)
+    if st.button("Run screener"):
+        snap = snapshot(tuple(universe[:40]))
+        f = snap[(snap.PE.fillna(1e9) <= max_pe) & snap.RSI.between(*rsi_rng) & (snap.Return3m >= min_ret)]
+        if above:
+            f = f[f.AboveSMA50]
+        st.dataframe(f.sort_values("Return3m", ascending=False).set_index("Ticker"), use_container_width=True)
+
+# ---------- Technical ----------
+with tabs[3]:
+    t = st.selectbox("Stock", data["watchlist"] + universe, key="tech")
+    hist = get_history(t)
+    if hist.empty:
+        st.warning("No data found.")
+    else:
+        d = add_indicators(hist)
+        fig = make_subplots(rows=3, cols=1, shared_xaxes=True, row_heights=[0.55, 0.2, 0.25], vertical_spacing=0.03)
+        fig.add_trace(go.Candlestick(x=d.index, open=d.Open, high=d.High, low=d.Low, close=d.Close, name="Price"), 1, 1)
+        fig.add_trace(go.Scatter(x=d.index, y=d.SMA20, name="SMA20"), 1, 1)
+        fig.add_trace(go.Scatter(x=d.index, y=d.SMA50, name="SMA50"), 1, 1)
+        fig.add_trace(go.Scatter(x=d.index, y=d.RSI, name="RSI"), 2, 1)
+        fig.add_hline(y=70, line_dash="dot", row=2, col=1)
+        fig.add_hline(y=30, line_dash="dot", row=2, col=1)
+        fig.add_trace(go.Scatter(x=d.index, y=d.MACD, name="MACD"), 3, 1)
+        fig.add_trace(go.Scatter(x=d.index, y=d.Signal, name="Signal"), 3, 1)
+        fig.update_layout(height=750, xaxis_rangeslider_visible=False)
+        st.plotly_chart(fig, use_container_width=True)
+        last = d.iloc[-1]
+        c1, c2, c3 = st.columns(3)
+        c1.metric("RSI (14)", f"{last.RSI:.1f}", "Overbought" if last.RSI > 70 else "Oversold" if last.RSI < 30 else "Neutral")
+        c2.metric("Trend (SMA20 vs 50)", "Bullish" if last.SMA20 > last.SMA50 else "Bearish")
+        c3.metric("MACD", "Bullish" if last.MACD > last.Signal else "Bearish")
+
+# ---------- Fundamentals ----------
+with tabs[4]:
+    t = st.selectbox("Stock", data["watchlist"] + universe, key="fund")
+    info = get_info(t)
+    fields = {"Name": "shortName", "Sector": "sector", "Market cap": "marketCap", "P/E (trailing)": "trailingPE",
+              "P/E (forward)": "forwardPE", "P/B": "priceToBook", "EPS": "trailingEps", "Dividend yield": "dividendYield",
+              "ROE": "returnOnEquity", "Profit margin": "profitMargins", "Revenue growth": "revenueGrowth",
+              "Debt/Equity": "debtToEquity", "52w high": "fiftyTwoWeekHigh", "52w low": "fiftyTwoWeekLow"}
+    st.table(pd.DataFrame([(k, str(info.get(v, "N/A"))) for k, v in fields.items()], columns=["Metric", "Value"]).set_index("Metric"))
+    if info.get("longBusinessSummary"):
+        st.caption(info["longBusinessSummary"])
+
+# ---------- News ----------
+with tabs[5]:
+    t = st.selectbox("Stock", data["watchlist"] + universe, key="news")
+    items = get_news(t)
+    if not items:
+        st.info("No news found.")
+    for n in items[:10]:
+        c = n.get("content", n)
+        url = (c.get("canonicalUrl") or {}).get("url") or c.get("link", "")
+        src = (c.get("provider") or {}).get("displayName") or c.get("publisher", "")
+        st.markdown(f"**[{c.get('title', 'Untitled')}]({url})**  \n{src}")
+
+# ---------- Big money ----------
+@st.cache_data(ttl=60)
+def volume_surge(tickers):
+    df = yf.download(list(tickers), period="3mo", auto_adjust=True, progress=False)
+    vol, close = df["Volume"], df["Close"]
+    if isinstance(vol, pd.Series):
+        vol, close = vol.to_frame(tickers[0]), close.to_frame(tickers[0])
+    rows = []
+    for t in vol.columns:
+        v, c = vol[t].dropna(), close[t].dropna()
+        if len(v) < 22 or len(c) < 2:
+            continue
+        rel = v.iloc[-1] / v.iloc[-21:-1].mean()
+        chg = (c.iloc[-1] / c.iloc[-2] - 1) * 100
+        sig = "-"
+        if rel >= 1.5 and chg > 0:
+            sig = "🟢 Possible buying"
+        elif rel >= 1.5 and chg < 0:
+            sig = "🔴 Possible selling"
+        rows.append({"Ticker": t, "Volume vs 20-day avg (x)": round(rel, 2),
+                     "Price change %": round(chg, 2), "Price": round(c.iloc[-1], 2), "Signal": sig})
+    return pd.DataFrame(rows)
+
+
+with tabs[6]:
+    st.subheader("1. Unusual volume (updates every minute)")
+    st.caption("Big institutions leave footprints as heavy volume. 1.5x or more on a rising price can mean buying. "
+               "This is a proxy, not confirmed institutional orders. Intraday volume is partial, so ratios grow during the day.")
+
+    @st.fragment(run_every="60s")
+    def surge():
+        sv = volume_surge(tuple((data["watchlist"] + universe)[:40]))
+        if sv.empty:
+            st.info("No data yet.")
+        else:
+            st.dataframe(sv.sort_values("Volume vs 20-day avg (x)", ascending=False).set_index("Ticker"),
+                         use_container_width=True)
+        st.caption(f"Updated {pd.Timestamp.now():%H:%M:%S}")
+
+    surge()
+
+    st.subheader("2. Who owns it (latest filings)")
+    t = st.selectbox("Stock", data["watchlist"] + universe, key="big")
+    tk = yf.Ticker(t)
+    for title, attr in [("Major holders", "major_holders"),
+                        ("Top institutional holders", "institutional_holders"),
+                        ("Insider transactions", "insider_transactions")]:
+        st.markdown(f"**{title}**")
+        try:
+            x = getattr(tk, attr)
+        except Exception:
+            x = None
+        if x is not None and len(x):
+            st.dataframe(x, use_container_width=True)
+        else:
+            st.caption("Not available for this stock.")
+
+    st.subheader("3. Daily big-money reports (India)")
+    st.caption("Official NSE data: bulk/block deals and FII/DII net buying are published after market close.")
+    c1, c2 = st.columns(2)
+    c1.link_button("NSE bulk & block deals", "https://www.nseindia.com/report-detail/display-bulk-and-block-deals")
+    c2.link_button("NSE FII / DII activity", "https://www.nseindia.com/reports/fii-dii")
+
+# ---------- Pro charts ----------
+PERIOD = {"1m": "1d", "5m": "5d", "15m": "1mo", "1h": "3mo", "1d": "1y", "1wk": "5y"}
+
+
+@st.cache_data(ttl=5)
+def chart_data(t, interval):
+    return yf.Ticker(t).history(period=PERIOD[interval], interval=interval, auto_adjust=False)
+
+
+def pro_chart(t, interval, height):
+    d = chart_data(t, interval)
+    if d.empty:
+        return None
+    d = add_indicators(d)
+    fig = make_subplots(rows=4, cols=1, shared_xaxes=True, vertical_spacing=0.02, row_heights=[0.5, 0.14, 0.17, 0.19])
+    fig.add_trace(go.Candlestick(x=d.index, open=d.Open, high=d.High, low=d.Low, close=d.Close, name=t,
+                                 increasing_line_color="#22c55e", decreasing_line_color="#ef4444"), 1, 1)
+    fig.add_trace(go.Scatter(x=d.index, y=d.SMA20, name="SMA20", line=dict(width=1)), 1, 1)
+    fig.add_trace(go.Scatter(x=d.index, y=d.SMA50, name="SMA50", line=dict(width=1)), 1, 1)
+    if d["Volume"].sum() > 0:
+        cols = ["#22c55e" if c >= o else "#ef4444" for o, c in zip(d.Open, d.Close)]
+        fig.add_trace(go.Bar(x=d.index, y=d.Volume, marker_color=cols, name="Volume"), 2, 1)
+    fig.add_trace(go.Scatter(x=d.index, y=d.RSI, name="RSI", line=dict(width=1)), 3, 1)
+    fig.add_hline(y=70, line_dash="dot", row=3, col=1)
+    fig.add_hline(y=30, line_dash="dot", row=3, col=1)
+    fig.add_trace(go.Bar(x=d.index, y=d.MACD - d.Signal, name="Hist", marker_color="#64748b"), 4, 1)
+    fig.add_trace(go.Scatter(x=d.index, y=d.MACD, name="MACD", line=dict(width=1)), 4, 1)
+    fig.add_trace(go.Scatter(x=d.index, y=d.Signal, name="Signal", line=dict(width=1)), 4, 1)
+    fig.update_layout(template="plotly_dark", height=height, xaxis_rangeslider_visible=False,
+                      paper_bgcolor="#0b1220", plot_bgcolor="#0b1220", hovermode="x unified",
+                      margin=dict(l=10, r=10, t=30, b=10), legend=dict(orientation="h", y=1.04))
+    return fig
+
+
+with tabs[7]:
+    opts = list(dict.fromkeys(data["watchlist"] + universe + list(INDICES.values())))
+    k1, k2, k3, k4 = st.columns([3, 1, 1, 1])
+    pick = k1.selectbox("Symbol (stocks, forex, crypto)", opts, key="pc")
+    typed = k1.text_input("Or type any symbol", placeholder="e.g. SBIN.NS, GBPUSD=X, SOL-USD").strip().upper()
+    sym = typed or pick
+    interval = k2.selectbox("Interval", list(PERIOD), index=4)
+    height = k3.slider("Height", 500, 1100, 850, 50)
+    live = k4.toggle("Live", value=True)
+
+    @st.fragment(run_every="5s" if live else None)
+    def show_chart():
+        q = quotes((sym,)).get(sym)
+        if q and q["Price"]:
+            chg = (q["Price"] / q["Prev"] - 1) * 100
+            st.metric(sym, f"{q['Price']:,.4f}".rstrip("0").rstrip("."), f"{chg:+.2f}%")
+        fig = pro_chart(sym, interval, height)
+        if fig is None:
+            st.warning("No data for this symbol or interval. Indian stocks need .NS, forex needs =X, crypto needs -USD.")
+        else:
+            st.plotly_chart(fig, use_container_width=True)
+        st.caption(f"Updated {pd.Timestamp.now():%H:%M:%S}")
+
+    show_chart()
+
+with tabs[8]:
+    st.link_button("🔗 Open TradingCharts (tradingcharts.co)", "https://tradingcharts.co", use_container_width=True)
+    st.caption("The box below tries to show the site inside this page. If it stays blank, the site does not allow "
+               "embedding, so use the button above.")
+    components.iframe("https://tradingcharts.co", height=800, scrolling=True)
+
+st.caption("Not financial advice. Free data can be delayed or inaccurate.")
